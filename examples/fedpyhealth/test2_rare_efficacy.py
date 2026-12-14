@@ -265,7 +265,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-real-local", action="store_true",
                    help="skip the 8 real_local classifiers (saves time on a "
                         "re-score where that baseline is already known)")
-    p.add_argument("--classifier", default="rnn", choices=["rnn", "logreg"],
+    p.add_argument("--classifier", default="rnn", choices=["rnn", "logreg", "gbm"],
                    help="downstream model. 'rnn' (default) is what every "
                         "existing result used, so it stays the default. "
                         "'logreg' fits one L2 logistic regression per code on "
@@ -280,6 +280,24 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "regularises harder, which is the knob that matters "
                         "for the smallest sites (142 records).")
     p.add_argument("--logreg-max-iter", type=int, default=2000)
+    p.add_argument("--gbm-max-iter", type=int, default=200,
+                   help="boosting iterations for --classifier gbm. sklearn's "
+                        "HistGradientBoostingClassifier early-stops on an "
+                        "internal validation split, so this is a ceiling "
+                        "rather than a fixed count.")
+    p.add_argument("--gbm-learning-rate", type=float, default=0.1)
+    p.add_argument("--gbm-max-leaf-nodes", type=int, default=31)
+    p.add_argument("--gbm-jobs", type=int, default=4,
+                   help="label columns to fit concurrently for --classifier "
+                        "gbm. The columns are independent, so this is pure "
+                        "throughput and does not change any score. 1 is the "
+                        "sequential path. MEMORY SCALES WITH THIS: each "
+                        "worker holds its own copy of the binned feature "
+                        "matrix and its own histograms, and 30 workers was "
+                        "measured at 8.7 GB resident, which stalled a 16 GB "
+                        "job. Raise it only with --mem to match. Inner "
+                        "OpenMP threads are divided among the workers so the "
+                        "two levels do not oversubscribe the cores.")
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--embedding-dim", type=int, default=128)
@@ -663,6 +681,94 @@ def train_and_score_logreg(
         y_prob[:, j] = clf.predict_proba(Xva)[:, 1]
     print(f"  [{tag}] logreg on {len(train_records)} records, "
           f"{Ytr.shape[1] - degenerate}/{Ytr.shape[1]} columns fittable",
+          flush=True)
+    return y_prob
+
+
+def train_and_score_gbm(
+    train_records, val_records, input_proc, label_proc, args, tag: str
+) -> np.ndarray:
+    """One histogram gradient-boosted tree ensemble per label column.
+
+    The third point on the capacity axis. ``logreg`` is a linear model that
+    cannot overfit a few hundred records the way the RNN does; ``gbm`` is
+    non-linear and can represent code interactions, but is still fit on the
+    SAME ``bag_of_codes`` matrix the logreg uses, so the three classifiers
+    differ in model class and in nothing else. That is the whole point: if the
+    arm ordering moves between them, it is the downstream model talking, not
+    the generators.
+
+    sklearn's HistGradientBoostingClassifier rather than XGBoost: no new
+    dependency, and PyHealth's own XGBoostModel builds its feature matrix from
+    visit counts (``nested_multihot``) rather than set membership, which would
+    confound the model change with a feature change.
+
+    Unlike the logreg path there is no class_weight="balanced" -- the
+    histogram implementation does not take one -- so at these prevalences the
+    trees see very few positives per column. Read a degenerate-looking column
+    as that, not as a bug.
+
+    A column with one class present is unfittable; those keep the training-set
+    prevalence as a constant score, exactly as the ``prior`` arm does, so they
+    neither help nor hurt an arm's macro mean.
+    """
+    from joblib import Parallel, delayed
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from threadpoolctl import threadpool_limits
+
+    Xtr, Xva = bag_of_codes(train_records, input_proc), bag_of_codes(
+        val_records, input_proc)
+    Ytr = np.stack([label_proc.process(r["rare_labels"]).numpy()
+                    for r in train_records])
+    y_prob = np.zeros((len(val_records), Ytr.shape[1]), dtype=np.float64)
+    n_cols = Ytr.shape[1]
+
+    def fit_column(j, inner_threads):
+        """Score one label column. Independent of every other column.
+
+        The OpenMP limit is applied HERE, not around the Parallel call.
+        omp_set_num_threads is per-thread state, so a limit set on the
+        calling thread never reaches joblib's workers: each one would
+        otherwise build a full-size pool of its own, which on a 32-core
+        allocation meant ~960 threads and more contention than work.
+        """
+        with threadpool_limits(limits=inner_threads):
+            col = Ytr[:, j]
+            if col.min() == col.max():
+                return j, float(col.mean()), True
+            clf = HistGradientBoostingClassifier(
+                max_iter=args.gbm_max_iter,
+                learning_rate=args.gbm_learning_rate,
+                max_leaf_nodes=args.gbm_max_leaf_nodes,
+                random_state=SEED)
+            clf.fit(Xtr, col)
+            return j, clf.predict_proba(Xva)[:, 1], False
+
+    # The columns share Xtr/Xva and nothing else, and each fit is seeded, so
+    # fitting them concurrently gives the same numbers as the sequential loop.
+    # Threads rather than processes: HistGradientBoostingClassifier does its
+    # work in OpenMP-parallel Cython that releases the GIL, and the feature
+    # matrix is shared instead of pickled to every worker. The outer and inner
+    # levels would otherwise each try to claim every core, so the inner
+    # OpenMP pool is capped to the share each worker is entitled to.
+    # sched_getaffinity, NOT cpu_count: under SLURM the latter reports every
+    # core on the node (128 here) rather than the cpuset the job was given, so
+    # sizing either pool from it oversubscribes the allocation several times
+    # over and the threads spend their time contending instead of working.
+    n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") \
+        else (os.cpu_count() or 1)
+    n_jobs = max(1, min(args.gbm_jobs or 4, n_cols, n_cpu))
+    inner = max(1, n_cpu // n_jobs)
+    results = Parallel(n_jobs=n_jobs, prefer="threads")(
+        delayed(fit_column)(j, inner) for j in range(n_cols))
+
+    degenerate = 0
+    for j, val, is_degen in results:
+        y_prob[:, j] = val
+        degenerate += is_degen
+    print(f"  [{tag}] gbm on {len(train_records)} records, "
+          f"{n_cols - degenerate}/{n_cols} columns fittable, "
+          f"{n_jobs} columns at a time x {inner} thread(s)",
           flush=True)
     return y_prob
 
@@ -1251,6 +1357,9 @@ def main(argv=None) -> None:
 
             if args.classifier == "logreg":
                 y_prob = train_and_score_logreg(
+                    recs, val_records, input_proc, label_proc, args, name)
+            elif args.classifier == "gbm":
+                y_prob = train_and_score_gbm(
                     recs, val_records, input_proc, label_proc, args, name)
             else:
                 y_prob = train_and_score(
