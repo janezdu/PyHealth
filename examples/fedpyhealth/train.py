@@ -65,7 +65,7 @@ from utils.fedparts import (
 )
 from generate import proportional_pool, write_synthetic
 from eval import evaluate_and_save
-from pyhealth.models import HALO
+from pyhealth.models import HALO, MDLM
 from pyhealth.models.generators.fedreg import clear_prox_ref, set_prox_ref
 
 # --- configuration ----------------------------------------------------------
@@ -334,6 +334,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "-- two implementations of the naming rule drift, and "
                         "the failure mode is a run silently scoring against "
                         "another run's directory.")
+    p.add_argument("--model", choices=["halo", "mdlm"], default=None,
+                   help="generator: halo (default) or mdlm, masked discrete "
+                        "diffusion (pyhealth/models/generators/mdlm.py). MDLM "
+                        "supports centralized, local, fedavg, fedavg_ft and "
+                        "fedprox, with --irm-rho, --latent-dim, --xm-k and "
+                        "--adapter lora_head; it refuses DP, KD, the rate "
+                        "penalty and the other adapters.")
+    p.add_argument("--mdlm-seq-len", type=int, default=None,
+                   help="MDLM tokens per patient (codes + one [SEP] between "
+                        "visits); longer patients are truncated. The first "
+                        "epoch prints the length quantiles and truncated "
+                        "fraction. Default 256.")
+    p.add_argument("--mdlm-steps", type=int, default=None,
+                   help="MDLM denoising steps at generation. Default 128.")
     p.add_argument("--latent-dim", type=int, default=None,
                    help="width of a per-patient latent z ~ N(0, I), projected "
                         "into the embedding at POSITION 1 -- the conditioning "
@@ -673,6 +687,8 @@ def make_run_name(cfg: dict) -> str:
             name += f"ad{cfg['dp_adaptive']:g}"
         if cfg.get("dp_mech") == "sgm":
             name += f"_sgmb{cfg['dp_sketch_b']}"
+    if cfg.get("model", "halo") == "mdlm":
+        name += f"_mdlm_L{cfg.get('mdlm_seq_len', 256)}"
     if cfg.get("latent_dim", 0) > 0:
         name += f"_z{cfg['latent_dim']}"
     if cfg.get("dropout", 0.0) > 0:
@@ -887,6 +903,8 @@ def build_config(argv: List[str] = None) -> dict:
         "irm_rho": args.irm_rho, "irm_warmup": args.irm_warmup,
         "irm_schedule": args.irm_schedule, "xm_k": args.xm_k,
         "dropout": args.dropout, "latent_dim": args.latent_dim,
+        "model": args.model, "mdlm_seq_len": args.mdlm_seq_len,
+        "mdlm_steps": args.mdlm_steps,
         "selftrain_frac": args.selftrain_frac,
         "selftrain_start": args.selftrain_start,
         "selftrain_at": args.selftrain_at,
@@ -945,6 +963,9 @@ def build_config(argv: List[str] = None) -> dict:
     cfg.setdefault("xm_k", 1)
     cfg.setdefault("dropout", 0.0)
     cfg.setdefault("latent_dim", 0)
+    cfg.setdefault("model", "halo")
+    cfg.setdefault("mdlm_seq_len", 256)
+    cfg.setdefault("mdlm_steps", 128)
     cfg.setdefault("selftrain_frac", 0.0)
     cfg.setdefault("selftrain_start", 0)
     cfg.setdefault("selftrain_at", 0.0)
@@ -1078,6 +1099,8 @@ def val_loss(model, dataset, device: str, batch_size: int = None) -> float:
 
     if len(dataset) == 0:
         return float("nan")
+    if hasattr(model, "eval_loss"):      # MDLM: seeded diffusion NELBO
+        return model.eval_loss(dataset, device, batch_size)
     loader = get_dataloader(dataset,
                             batch_size=batch_size or int(model._batch_size),
                             shuffle=False)
@@ -2955,8 +2978,39 @@ if __name__ == "__main__":
                   f"integer rounds -- pick ft_epochs so total_epochs - ft_epochs "
                   f"is divisible by local_epochs for an exact match).")
 
+    if cfg["model"] == "mdlm":
+        bad = []
+        ok = ("centralized", "local", "fedavg", "fedavg_ft", "fedprox")
+        if regime not in ok:
+            bad.append(f"--regime {regime} (use {'/'.join(ok)})")
+        if cfg["adapter"] not in ("none", "lora_head"):
+            bad.append(f"--adapter {cfg['adapter']} (only none/lora_head)")
+        for knob, off in (("dp_clip", 0.0), ("kd_lambda", 0.0),
+                          ("rate_mu", 0.0), ("init_from", None),
+                          ("selftrain_frac", 0.0), ("adapter_mu", 0.0),
+                          ("adapter_l1", 0.0), ("adapter_sparsity", 0.0)):
+            if cfg.get(knob, off) != off:
+                bad.append(f"--{knob.replace('_', '-')}")
+        if bad:
+            raise ValueError("--model mdlm does not support: " + ", ".join(bad))
+
     def build_model(epochs: int):
-        """Fresh HALO sharing the global vocab (so weights are compatible)."""
+        """Fresh generator sharing the global vocab (so weights are compatible)."""
+        if cfg["model"] == "mdlm":
+            return MDLM(
+                dataset=sample_dataset,
+                embed_dim=cfg["embed_dim"],
+                n_heads=cfg["n_heads"],
+                n_layers=cfg["n_layers"],
+                seq_len=cfg["mdlm_seq_len"],
+                sampling_steps=cfg["mdlm_steps"],
+                batch_size=cfg["batch_size"],
+                epochs=epochs,
+                lr=cfg["lr"],
+                dropout=cfg["dropout"],
+                latent_dim=cfg["latent_dim"],
+                save_dir=save_dir,
+            )
         return HALO(
             dataset=sample_dataset,
             embed_dim=cfg["embed_dim"],

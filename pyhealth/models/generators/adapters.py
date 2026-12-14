@@ -154,6 +154,29 @@ class LoRAMaskedLinear(nn.Module):
 
 
 #: Adapter variants. Keys are what ``--adapter`` accepts.
+class LoRALinear(nn.Module):
+    """LoRA on a plain ``nn.Linear``: ``W x + b + scale * B A x``.
+
+    Used for MDLM's output head, which has no causal mask (the denoiser is
+    bidirectional), so the dense ``B @ A`` update needs no masking.
+    """
+
+    def __init__(self, base: nn.Linear, rank: int, alpha: float = None):
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        self.rank = int(rank)
+        self.scale = (alpha if alpha is not None else float(rank)) / float(rank)
+        out_f, in_f = base.weight.shape
+        self.A = nn.Parameter(torch.randn(self.rank, in_f) * 0.02)
+        self.B = nn.Parameter(torch.zeros(out_f, self.rank))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        delta = nn.functional.linear(nn.functional.linear(x, self.A), self.B)
+        return self.base(x) + delta * self.scale
+
+
 VARIANTS = ("none", "lora_attn", "last_mlp", "lora_head",
             "last_mlp_l1", "last_mlp_iht")
 
@@ -384,6 +407,9 @@ def apply_adapter(halo_model: nn.Module, variant: str, rank: int = 8
         # No wrapping: just unfreeze the final block's feedforward in place.
         for p in halo_model.transformer.h[-1].mlp.parameters():
             p.requires_grad_(True)
+    elif variant == "lora_head" and not hasattr(halo_model, "ehr_head"):
+        # MDLM: one bidirectional output projection, no autoregressive head.
+        halo_model.head = LoRALinear(halo_model.head, rank)
     elif variant == "lora_head":
         head = halo_model.ehr_head
         head.auto1 = LoRAMaskedLinear(head.auto1, rank)

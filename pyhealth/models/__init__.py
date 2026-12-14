@@ -73,6 +73,7 @@ from .protoecgnet import (
     ResNet2dBackbone as ResNet2dBackbone,
 )
 from .generators.halo import HALO
+from .generators.mdlm import MDLM
 from .generators.gpt2 import GPT2
 from .generators.promptehr import PromptEHR
 from .generators.medgan import MedGAN

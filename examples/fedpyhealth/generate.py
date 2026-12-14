@@ -42,7 +42,7 @@ from typing import Dict, List, Tuple
 import torch
 
 from utils.cohort import DEFAULT_CACHE_DIR, load_fold, load_manifest
-from pyhealth.models import HALO
+from pyhealth.models import HALO, MDLM
 
 # Checkpoint filename per regime. Single-model regimes name one file; the
 # multi-model regimes format in the hospital id.
@@ -142,6 +142,27 @@ def build_generator(cfg: dict, sample_dataset, save_dir: str):
     config.json is what keeps the two sides in step without the caller having to
     remember which adapter a directory holds.
     """
+    if cfg.get("model", "halo") == "mdlm":
+        model = MDLM(
+            dataset=sample_dataset,
+            embed_dim=cfg["embed_dim"],
+            n_heads=cfg["n_heads"],
+            n_layers=cfg["n_layers"],
+            seq_len=cfg.get("mdlm_seq_len", 256),
+            sampling_steps=cfg.get("mdlm_steps", 128),
+            batch_size=cfg["batch_size"],
+            dropout=cfg.get("dropout", 0.0),
+            latent_dim=cfg.get("latent_dim", 0),
+            epochs=1,
+            lr=cfg["lr"],
+            save_dir=save_dir,
+        )
+        adapter = cfg.get("adapter", "none")
+        if adapter and adapter != "none":
+            from pyhealth.models.generators.adapters import apply_adapter
+            apply_adapter(model.halo_model, adapter,
+                          int(cfg.get("adapter_rank", 8)))
+        return model
     model = HALO(
         dataset=sample_dataset,
         embed_dim=cfg["embed_dim"],

@@ -510,7 +510,7 @@ NAME_AFFECTING = ("--n-rounds", "--local-epochs", "--ft-epochs", "--weighting",
                   # build the same run name and clobber each other's save_dir.
                   "--fedprox-mu", "--ditto-lambda", "--kd-lambda",
                   "--perada-lambda", "--perada-kd-steps", "--perada-kd-pool",
-                  "--rate-mu")
+                  "--rate-mu", "--model", "--mdlm-seq-len", "--mdlm-steps")
 
 
 #: Boolean train.py flags that must appear in the run name. The suffix has to
