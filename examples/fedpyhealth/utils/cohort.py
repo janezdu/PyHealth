@@ -1273,12 +1273,37 @@ def build(args) -> None:
     # regime on subtly different data.
     print("\nVerifying: rebuilding from cache and comparing tensors...",
           flush=True)
+    # With --icd-unify the cache is in a different vocabulary from the eICU
+    # tensors, so compare decoded code sets per visit: the eICU tensor decoded
+    # in the ORIGINAL vocabulary and mapped, against the cached tensor decoded
+    # in the rebuilt one.
+    new_index_to_code = {v: k for k, v in processor.code_vocab.items()}
+
+    def as_code_sets(tensor, lookup, mapper=None):
+        out = []
+        for visit in tensor:
+            codes = [lookup.get(int(c))
+                     for c in visit.nonzero().flatten().tolist()]
+            codes = [c for c in codes if c not in (None, "<pad>", "<unk>")]
+            if mapper is not None:
+                codes = mapper(codes)
+            if codes:
+                out.append(sorted(set(codes)))
+        return out
+
+    def comparable(tensor, eicu_side):
+        if unifier is None:
+            return tensor.tolist()
+        if eicu_side:
+            return as_code_sets(tensor, index_to_code, unifier.map_visit)
+        return as_code_sets(tensor, new_index_to_code)
+
     want = {}
     for i in range(len(samples)):
         s = samples[i]
         pid = str(s["patient_id"])
         if str(s.get("hospital_id")) in set(cohort):
-            want[pid] = s["visits"].tolist()
+            want[pid] = comparable(s["visits"], eicu_side=True)
     checked = 0
     for fold in FOLDS:
         cached = load_fold(args.out, fold, only=cohort, processor=processor)
@@ -1287,12 +1312,15 @@ def build(args) -> None:
                              f"expected {totals[fold]}")
         for i in range(len(cached)):
             s = cached[i]
-            if s["visits"].tolist() != want.get(str(s["patient_id"])):
+            if comparable(s["visits"], eicu_side=False) != want.get(
+                    str(s["patient_id"])):
                 raise ValueError(
                     f"{fold}: patient {s['patient_id']} does not reproduce the "
                     "eICU tensor. Do NOT train on this cache.")
             checked += 1
-    print(f"OK: all {checked} cached samples reproduce byte-identical tensors.")
+    print(f"OK: all {checked} cached samples reproduce "
+          + ("the mapped eICU codes, visit by visit." if unifier is not None
+             else "byte-identical tensors."))
     print(f"\nUse it with:  --cohort-cache {args.out}")
 
 
