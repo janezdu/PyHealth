@@ -10,7 +10,7 @@
 # arms. This script is what produces publishable numbers. See
 # notes/RECIPE.md for the reasoning behind each control.
 #
-# WHAT IT RUNS  (4 steps, ~30-60 min on one A100)
+# WHAT IT RUNS  (5 steps, ~30-60 min on one A100)
 #
 #   1. Regenerate synthetic at PER_HOSP per hospital, from the checkpoints
 #      already on disk. No retraining.
@@ -20,10 +20,15 @@
 #      pooled cohort test fold (--real-scope pooled).
 #   4. Test 2, matched budget -- every downstream classifier trains on PER_HOSP
 #      records.
+#   5. Test 3, co-occurrence, GENERALIST target only -- pair prevalence and
+#      NPMI on the top train-fold code pairs, against the pooled test fold.
+#      The specialist target is not run: per-site folds hold too few
+#      qualifying pairs for it to separate a real control from a shuffled one
+#      (see test3_cooccurrence.py). CPU, a few minutes.
 #
 # WHY THE CONTROLS
 #
-#   --synth-cap PER_HOSP  (steps 2-3)
+#   --synth-cap PER_HOSP  (steps 2-3, 5)
 #       Prevalence resolves only to 1/N. The shared-generator arms (fedavg,
 #       centralized) have no per-site ceiling -- train.py hands each hospital
 #       the whole pooled generation -- so uncapped they hold 8x what local and
@@ -123,7 +128,7 @@ for a in $ARMS; do
     fi
 done
 
-echo "############ 1/4  regenerating at ${PER_HOSP}/hospital (no retraining)"
+echo "############ 1/5  regenerating at ${PER_HOSP}/hospital (no retraining)"
 for a in $ARMS; do
     echo "---- $a"
     python examples/fedpyhealth/generate.py \
@@ -132,26 +137,34 @@ for a in $ARMS; do
         --synth-per-hospital "$PER_HOSP"
 done
 
-echo "############ 2/4  Test 1, SPECIALIST target (each site vs its own fold)"
+echo "############ 2/5  Test 1, SPECIALIST target (each site vs its own fold)"
 python examples/fedpyhealth/test1_prevalence.py \
     --cohort-cache "$CACHE" $RUNS \
     --fold test --synth-cap "$PER_HOSP" \
     --rare-scope pooled --real-scope hospital \
     --out "$RESULTS/test1_prevalence_${STEM}_capped_pooledrare.json"
 
-echo "############ 3/4  Test 1, GENERALIST target (all sites vs pooled fold)"
+echo "############ 3/5  Test 1, GENERALIST target (all sites vs pooled fold)"
 python examples/fedpyhealth/test1_prevalence.py \
     --cohort-cache "$CACHE" $RUNS \
     --fold test --synth-cap "$PER_HOSP" \
     --rare-scope pooled --real-scope pooled \
     --out "$RESULTS/test1_prevalence_${STEM}_pooledreal_pooledrare.json"
 
-echo "############ 4/4  Test 2, matched budget ${PER_HOSP} records/classifier"
+echo "############ 4/5  Test 2, matched budget ${PER_HOSP} records/classifier"
 python examples/fedpyhealth/test2_rare_efficacy.py \
     --cohort-cache "$CACHE" $RUNS \
     --fold test --train-budget "$PER_HOSP" \
     --out "$RESULTS/test2_rare_efficacy_${STEM}_budget${PER_HOSP}.json"
 
+echo "############ 5/5  Test 3, co-occurrence, GENERALIST target (pooled fold)"
+python examples/fedpyhealth/test3_cooccurrence.py \
+    --cohort-cache "$CACHE" $RUNS \
+    --fold test --synth-cap "$PER_HOSP" --real-scope pooled \
+    --n-bootstraps 200 --bootstrap-seed 0 \
+    --out "$RESULTS/test3_cooccurrence_${STEM}_pooledreal.json"
+
 echo
-echo "Done. Render the dashboard with a config naming these three files:"
+echo "Done. Render the dashboard with a config naming the Test 1/2 files"
+echo "(Test 3 is not on the dashboard yet):"
 echo "  python examples/fedpyhealth/eda.py fidelity --config examples/fedpyhealth/viz/${COHORT%%_*}.yaml"

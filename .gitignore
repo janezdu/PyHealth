@@ -161,6 +161,8 @@ examples/fedpyhealth/cohorts/*.json
 # Legacy selection record (ids + size stats, no patient ids). Predates the
 # naming scheme; keeps its name because sweep configs and run names cite it.
 !examples/fedpyhealth/cohorts/standard_8.json
+# ICD-10 -> ICD-9 code table (codes only, no patient data); read by utils/icd_unify.py.
+!examples/fedpyhealth/cohorts/icd10_to_icd9_overrides.json
 # Overleaf/GitHub paper repo (separate git repo)
 /paper/
 

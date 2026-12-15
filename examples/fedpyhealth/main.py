@@ -11,7 +11,8 @@ half-finished comparison.
     # one training regime (submits, prints the job id)
     python examples/fedpyhealth/main.py train --regime fedavg --profile full
 
-    # the whole table: four regimes, then Test 2 chained after they all finish
+    # the whole table: the regimes, then Tests 1-3 chained after they all finish
+    # (Test 3 = code co-occurrence, test3_cooccurrence.py)
     python examples/fedpyhealth/main.py all --profile full \
         --cohort-cache $FEDCOHORT_CACHE/strat8
 
@@ -68,6 +69,7 @@ PROFILE_RESOURCES = {
 TEST_RESOURCES = {
     "test1": {"time": "03:00:00", "mem": "128g"},
     "test2": {"time": "06:00:00", "mem": "128g"},
+    "test3": {"time": "01:00:00", "mem": "64g"},
 }
 
 SBATCH_TEMPLATE = """#!/bin/bash
@@ -161,6 +163,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     for name, helptext in (
         ("test1", "prevalence fidelity (test1_prevalence.py)"),
         ("test2", "pooled rare-code ML efficacy / TSTR (test2_rare_efficacy.py)"),
+        ("test3", "code co-occurrence fidelity (test3_cooccurrence.py)"),
     ):
         t = sub.add_parser(name, parents=[common], help=helptext)
         t.add_argument("--after", default=None,
@@ -775,15 +778,17 @@ def out_for_tests(which: str, passthrough: Sequence[str]) -> List[str]:
     cohort = os.path.basename(os.path.normpath(cache))
     if not cohort:
         return []
-    stem = {"test1": "test1_prevalence", "test2": "test2_rare_efficacy"}[which]
+    stem = {"test1": "test1_prevalence", "test2": "test2_rare_efficacy",
+            "test3": "test3_cooccurrence"}[which]
     return ["--out", f"_outputs/results/tests/{stem}_{cohort}.json"]
 
 
 def test_job(which: str, passthrough: Sequence[str], args,
              depends_on: str = None) -> str:
-    """Submit a scoring job. ``which`` is ``test1`` or ``test2``."""
+    """Submit a scoring job. ``which`` is ``test1``, ``test2`` or ``test3``."""
     script_name = {"test1": "test1_prevalence.py",
-                   "test2": "test2_rare_efficacy.py"}[which]
+                   "test2": "test2_rare_efficacy.py",
+                   "test3": "test3_cooccurrence.py"}[which]
     res = TEST_RESOURCES[which]
     passthrough, fold_args = fold_for_tests(passthrough)
     out_args = out_for_tests(which, passthrough)
@@ -839,19 +844,19 @@ def main(argv: List[str] = None) -> None:
         ids = [job_id for job_id, _ in submitted]
         dep = ":".join(ids)
 
-        # Both tests read each run's synthetic.json, so they wait for all four.
+        # Every test reads each run's synthetic.json, so they wait for all four.
         # The launcher assigned the run names, so it can build the --run specs
         # itself instead of asking the user to copy them out of four logs.
         run_specs: List[str] = []
         for (_, run_name), regime in zip(submitted, REGIMES):
             run_specs += ["--run", f"{regime}={save_dir_for(run_name)}"]
         print()
-        for which in ("test1", "test2"):
+        for which in ("test1", "test2", "test3"):
             test_job(which, list(passthrough) + run_specs, args, depends_on=dep)
         print(f"\nChained after {dep}. If a training job fails, its dependent "
               "tests stay queued as DependencyNeverSatisfied -- scancel them.")
 
-    elif args.job in ("test1", "test2"):
+    elif args.job in ("test1", "test2", "test3"):
         test_job(args.job, passthrough, args, depends_on=args.after)
 
 

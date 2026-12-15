@@ -1027,6 +1027,15 @@ def build(args) -> None:
     print(f"Total samples: {len(samples)}   code vocab: "
           f"{processor.vocab_size()}", flush=True)
 
+    unifier = None
+    if args.icd_unify == "icd9":
+        try:
+            from utils.icd_unify import ICD10To9
+        except ImportError:                     # run as a script from utils/
+            from icd_unify import ICD10To9
+        unifier = ICD10To9(strict=args.strict_icd)
+        print("Mapping ICD-10 codes onto ICD-9 (--icd-unify icd9)", flush=True)
+
     dropped = cross_hospital_patients(args.eicu_root) if args.drop_cross else set()
     if dropped:
         print(f"Excluding {len(dropped)} patients seen at >1 hospital")
@@ -1051,6 +1060,8 @@ def build(args) -> None:
             codes = [index_to_code.get(int(c))
                      for c in visit.nonzero().flatten().tolist()]
             codes = [c for c in codes if c not in (None, "<pad>", "<unk>")]
+            if unifier is not None:
+                codes = unifier.map_visit(codes)
             if codes:
                 visits.append(codes)
         if not visits:
@@ -1150,6 +1161,39 @@ def build(args) -> None:
               + (f"   ({n_repaired} moved to hold the guarantee)"
                  if n_repaired else ""))
 
+    if args.split_reference:
+        with open(os.path.join(args.split_reference, MANIFEST_FILE)) as fh:
+            ref = json.load(fh)["per_hospital"]
+        diff = [(h, f) for h in cohort for f in FOLDS
+                if ref.get(h, {}).get("fold_sha256", {}).get(f)
+                != per_hospital[h]["fold_sha256"][f]]
+        if diff:
+            raise SystemExit(
+                f"split differs from {args.split_reference} for "
+                f"{diff[:6]}{' ...' if len(diff) > 6 else ''}; this build is "
+                "NOT the same patients in the same folds. Nothing written past "
+                "the fold files -- delete --out before retrying.")
+        print(f"Split matches {args.split_reference} on every hospital and "
+              "fold.")
+
+    if unifier is not None:
+        # The processor was fitted on the RAW codes. Rebuild its vocabulary in
+        # the mapped space, in the original index order, so ICD-10 entries that
+        # merged into an ICD-9 code disappear and any new ICD-9 target exists.
+        vocab = {"<pad>": 0, "<unk>": 1}
+        for code, _ in sorted(processor.code_vocab.items(), key=lambda kv: kv[1]):
+            if code in vocab:
+                continue
+            vocab.setdefault(unifier.map_code(code), len(vocab))
+        processor.code_vocab = vocab
+        processor._next_index = len(vocab)
+        rep_ = unifier.report()
+        print(f"ICD-10 -> ICD-9: {len(rep_['mapped'])} codes mapped, "
+              f"{len(rep_['unmapped_kept'])} kept unmapped "
+              f"{rep_['unmapped_kept'][:10]}; vocab now {len(vocab)}")
+        for c, m in rep_["mapped"].items():
+            print(f"    {c:10s} -> {m['to']:8s} ({m['how']})")
+
     # --- manifest ---
     write_processor(processor, os.path.join(args.out, VOCAB_FILE))
     pooled = sorted(pooled_rare)
@@ -1200,6 +1244,9 @@ def build(args) -> None:
         "pooled_rare_support": support,
         "global_rare_prevalence_max": args.global_rare_prevalence_max,
         "global_rare_codes": global_rare,
+        "icd_unify": args.icd_unify,
+        "icd_unify_report": unifier.report() if unifier is not None else None,
+        "split_reference": args.split_reference,
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "git_sha": _git_sha(),
     }
@@ -1226,12 +1273,37 @@ def build(args) -> None:
     # regime on subtly different data.
     print("\nVerifying: rebuilding from cache and comparing tensors...",
           flush=True)
+    # With --icd-unify the cache is in a different vocabulary from the eICU
+    # tensors, so compare decoded code sets per visit: the eICU tensor decoded
+    # in the ORIGINAL vocabulary and mapped, against the cached tensor decoded
+    # in the rebuilt one.
+    new_index_to_code = {v: k for k, v in processor.code_vocab.items()}
+
+    def as_code_sets(tensor, lookup, mapper=None):
+        out = []
+        for visit in tensor:
+            codes = [lookup.get(int(c))
+                     for c in visit.nonzero().flatten().tolist()]
+            codes = [c for c in codes if c not in (None, "<pad>", "<unk>")]
+            if mapper is not None:
+                codes = mapper(codes)
+            if codes:
+                out.append(sorted(set(codes)))
+        return out
+
+    def comparable(tensor, eicu_side):
+        if unifier is None:
+            return tensor.tolist()
+        if eicu_side:
+            return as_code_sets(tensor, index_to_code, unifier.map_visit)
+        return as_code_sets(tensor, new_index_to_code)
+
     want = {}
     for i in range(len(samples)):
         s = samples[i]
         pid = str(s["patient_id"])
         if str(s.get("hospital_id")) in set(cohort):
-            want[pid] = s["visits"].tolist()
+            want[pid] = comparable(s["visits"], eicu_side=True)
     checked = 0
     for fold in FOLDS:
         cached = load_fold(args.out, fold, only=cohort, processor=processor)
@@ -1240,12 +1312,15 @@ def build(args) -> None:
                              f"expected {totals[fold]}")
         for i in range(len(cached)):
             s = cached[i]
-            if s["visits"].tolist() != want.get(str(s["patient_id"])):
+            if comparable(s["visits"], eicu_side=False) != want.get(
+                    str(s["patient_id"])):
                 raise ValueError(
                     f"{fold}: patient {s['patient_id']} does not reproduce the "
                     "eICU tensor. Do NOT train on this cache.")
             checked += 1
-    print(f"OK: all {checked} cached samples reproduce byte-identical tensors.")
+    print(f"OK: all {checked} cached samples reproduce "
+          + ("the mapped eICU codes, visit by visit." if unifier is not None
+             else "byte-identical tensors."))
     print(f"\nUse it with:  --cohort-cache {args.out}")
 
 
@@ -1405,6 +1480,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-cross-hospital", dest="drop_cross",
                    action="store_false",
                    help="keep patients seen at more than one hospital")
+    p.add_argument("--icd-unify", choices=["none", "icd9"], default="none",
+                   help="icd9: map ICD-10 diagnosis codes onto ICD-9 (see "
+                        "utils/icd_unify.py) before rare codes and the "
+                        "vocabulary are computed. The split is unaffected "
+                        "(it depends only on patient ids); pass "
+                        "--split-reference to prove it.")
+    p.add_argument("--strict-icd", action="store_true",
+                   help="with --icd-unify: error on an ICD-10 code that has "
+                        "no mapping, instead of keeping it and reporting it. "
+                        "Applies to every eICU patient walked, not only the "
+                        "cohort's hospitals")
+    p.add_argument("--split-reference", default=None,
+                   help="an existing cache dir whose per-hospital fold hashes "
+                        "this build must reproduce exactly; the build aborts "
+                        "before writing the manifest if any fold differs")
     p.add_argument("--no-verify", action="store_true",
                    help="skip the read-back check (not recommended: it is the "
                         "only thing proving the cache reproduces the data)")
