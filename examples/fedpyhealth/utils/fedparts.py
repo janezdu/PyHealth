@@ -39,9 +39,15 @@ PERSONAL_RULES: Dict[str, Callable[[str], bool]] = {
     # Plain FedAvg: nothing is held back.
     "none": lambda k: False,
     # FedRep: the autoregressive code head stays local, the trunk is shared.
-    "head": lambda k: ".ehr_head." in k or k.startswith("ehr_head."),
+    # MDLM names the same layer ``halo_model.head``.
+    "head": lambda k: (".ehr_head." in k or k.startswith("ehr_head.")
+                       or k.startswith("halo_model.head.")),
     # LG-FedAvg: the trunk stays local, the head is shared.
-    "body": lambda k: ".transformer." in k or k.startswith("transformer."),
+    # MDLM has no ``transformer`` wrapper: its trunk is these four modules.
+    "body": lambda k: (".transformer." in k or k.startswith("transformer.")
+                       or k.startswith(("halo_model.h.", "halo_model.ln_f.",
+                                        "halo_model.tok_embed.",
+                                        "halo_model.pos_embed."))),
     # Kept for completeness; on HALO this selects only LayerNorm affine
     # parameters, a fraction of a percent of the model, so a method built on it
     # has almost nothing to act on here. Not wired to a regime.

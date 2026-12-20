@@ -196,6 +196,7 @@ class MDLM(BaseModel):
         # FedProx and checkpoint code address the inner network by this name.
         self.halo_model = MDLMNet(self.config)
         self.last_irm = None
+        self.last_inv = None
         self.last_kd = None
         self.last_rate = None
         self.last_sparse = {}
@@ -385,6 +386,33 @@ class MDLM(BaseModel):
             risks.append(loss)
         return (risks[0] + risks[1]) / 2, (grads[0] * grads[1]).sum()
 
+    def _inv_terms(self, tokens, sample_weights, xm_k, kind, ref, stats):
+        """Risk and V-REx / Fishr penalty for one batch (see ``invariance``).
+
+        The head's input and output are captured during the ordinary loss
+        forward, so Fishr costs one extra autograd pass over the head, not a
+        second forward through the network.
+        """
+        from pyhealth.models.generators import invariance as inv
+        need_v = kind in ("fishr", "probe")
+        if need_v:
+            with inv.capture_io(self.halo_model.head) as calls:
+                per = self._diffusion_loss(tokens, reduce=False, xm_k=xm_k)
+        else:
+            per = self._diffusion_loss(tokens, reduce=False, xm_k=xm_k)
+        if sample_weights is not None:
+            per = per * sample_weights
+        risk = per.mean()
+        v = inv.head_grad_variance(per, calls) if need_v else None
+        p_vrex = inv.vrex_penalty(risk, ref.get("mu"), ref.get("relative", False))
+        p_fishr = (inv.fishr_penalty(v, ref.get("v_bar"), ref.get("relative", False)) if need_v
+                   else risk.new_zeros(()))
+        penalty = {"vrex": p_vrex, "fishr": p_fishr}.get(
+            kind, risk.new_zeros(()))
+        stats.add(float(risk), float(penalty), v,
+                  float(p_vrex), float(p_fishr))
+        return risk, penalty
+
     def train_model(self, train_dataset, val_dataset=None, device=None,
                     on_epoch_end: Callable[[int, float], None] = None,
                     sample_weight_fn: Callable[[dict], "torch.Tensor"] = None,
@@ -394,8 +422,18 @@ class MDLM(BaseModel):
                     kd_teacher=None, adapter_mu: float = 0.0,
                     adapter_l1: float = 0.0, adapter_sparsity: float = 0.0,
                     adapter_iht_every: int = 1,
-                    adapter_optim: str = "adam") -> None:
+                    adapter_optim: str = "adam",
+                    inv_kind: str = "none", inv_lam=0.0,
+                    inv_ref: dict = None) -> None:
         """Train with Adam on the diffusion loss.
+
+        ``inv_kind`` in ``{"vrex", "fishr", "probe"}`` turns on a cross-site
+        invariance penalty (see :mod:`~pyhealth.models.generators.invariance`):
+        ``inv_lam`` (float or ``epoch -> float``) weights it, and ``inv_ref``
+        holds the server's last-round reference (``{"mu": float,
+        "v_bar": tensor}``, either may be ``None``). ``"probe"`` computes both
+        statistics and adds no penalty. What this client reports back is left
+        in ``self.last_inv``.
 
         Same contract as :meth:`HALO.train_model` for the options it supports:
         a fresh optimizer per call (FedAvg's local step), ``on_epoch_end``
@@ -417,10 +455,34 @@ class MDLM(BaseModel):
         bad = [k for k, on in unsupported.items() if on]
         if bad:
             raise NotImplementedError(f"MDLM does not implement {bad}")
+        from pyhealth.models.generators import invariance as inv
+        if inv_kind not in inv.KINDS:
+            raise ValueError(f"inv_kind {inv_kind!r} not in {inv.KINDS}")
+        if inv_kind != "none" and (callable(irm_rho) or float(irm_rho) > 0):
+            raise ValueError("inv_kind and irm_rho are alternative penalties; "
+                             "turn one off.")
+        inv_ref = inv_ref or {}
+        inv_stats = inv.InvStats()
 
         device = self._resolve_device(device)
         self.to(device)
         print(f"Training on: {device}")
+        if getattr(self, "dp", None):
+            from pyhealth.models.generators.dpsgd import dp_train
+            bad = [k for k, on in {
+                "sample_weight_fn": sample_weight_fn is not None,
+                "val_dataset": val_dataset is not None,
+                "prox_mu": prox_mu > 0, "kd_lambda": kd_lambda > 0,
+                "rate_mu": rate_mu > 0, "adapter_mu": adapter_mu > 0,
+                "adapter_l1": adapter_l1 > 0,
+                "adapter_sparsity": adapter_sparsity > 0,
+                "adapter_optim": adapter_optim != "adam",
+                "inv_kind": inv_kind != "none"}.items() if on]
+            if bad:
+                raise NotImplementedError(f"DP training does not support {bad}")
+            return dp_train(self, train_dataset, device, on_epoch_end,
+                            irm_rho, xm_k, float(adapter_lr) or None)
+
         if prox_mu > 0.0:
             from pyhealth.models.generators.fedreg import get_prox_ref
             ref = get_prox_ref(self.halo_model)
@@ -451,7 +513,16 @@ class MDLM(BaseModel):
                     if sw is not None:
                         sw = sw.to(self.device)
                 optimizer.zero_grad()
-                if rho > 0.0:
+                if inv_kind != "none":
+                    lam = float(inv_lam(epoch)) if callable(inv_lam) \
+                        else float(inv_lam)
+                    risk, penalty = self._inv_terms(tokens, sw, xm_k, inv_kind,
+                                                    inv_ref, inv_stats)
+                    loss = risk + lam * penalty
+                    if lam > 1.0:
+                        loss = loss / lam
+                    pen_sum += penalty.item()
+                elif rho > 0.0:
                     risk, penalty = self._irm_terms(tokens, sw, xm_k=xm_k)
                     loss = risk + rho * penalty
                     if rho > 1.0:
@@ -505,6 +576,8 @@ class MDLM(BaseModel):
             n_b = max(1, n_b)
             self.last_irm = {"risk": risk_sum / n_b, "penalty": pen_sum / n_b,
                              "rho": rho}
+            self.last_inv = (inv_stats.report() if inv_kind != "none"
+                             else None)
             self.last_xm = ({"k": xm_k, "spread": xm_spread / max(1, xm_n),
                              "win_entropy": xm_ent / max(1, xm_n)}
                             if xm_k > 1 else None)

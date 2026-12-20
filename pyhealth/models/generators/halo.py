@@ -789,6 +789,53 @@ class HALO(BaseModel):
         return risk, penalty
 
 
+    def _inv_terms(self, batch_ehr, batch_mask, sample_weights, xm_k, kind,
+                   ref, stats):
+        """Risk and V-REx / Fishr penalty for one batch (see ``invariance``).
+
+        Fishr's "output layer" is ``ehr_head.auto2`` restricted to the rows that
+        become code logits, with the autoregressive weight mask applied, so the
+        statistic covers exactly the weights that produce the predictions.
+        """
+        from pyhealth.models.generators import invariance as inv
+        need_v = kind in ("fishr", "probe")
+        auto2 = self.halo_model.ehr_head.auto2
+
+        def per_patient():
+            kw = dict(position_ids=None, ehr_labels=batch_ehr,
+                      ehr_masks=batch_mask,
+                      pos_loss_weight=self.config.pos_loss_weight,
+                      sample_weights=sample_weights, reduce=False)
+            if xm_k > 1:
+                return torch.stack([
+                    self.halo_model(batch_ehr, z=self._draw_z(
+                        batch_ehr.shape[0]), **kw)[0]
+                    for _ in range(xm_k)]).min(0).values
+            return self.halo_model(batch_ehr, z=self._draw_z(
+                batch_ehr.shape[0]), **kw)[0]
+
+        if need_v:
+            with inv.capture_io(auto2) as calls:
+                per = per_patient()
+        else:
+            per = per_patient()
+        risk = per.mean()
+        v = None
+        if need_v:
+            ne = self.config.n_embd
+            rows = slice(ne - 1, ne - 1 + self.config.total_vocab_size)
+            v = inv.head_grad_variance(per, calls, rows=rows,
+                                       weight_mask=auto2.mask[rows, :].to(
+                                           per.dtype))
+        p_vrex = inv.vrex_penalty(risk, ref.get("mu"), ref.get("relative", False))
+        p_fishr = (inv.fishr_penalty(v, ref.get("v_bar"), ref.get("relative", False)) if need_v
+                   else risk.new_zeros(()))
+        penalty = {"vrex": p_vrex, "fishr": p_fishr}.get(
+            kind, risk.new_zeros(()))
+        stats.add(float(risk), float(penalty), v,
+                  float(p_vrex), float(p_fishr))
+        return risk, penalty
+
     def _draw_z(self, batch_size: int):
         """One z ~ N(0, I) per PATIENT, or None when the latent is disabled.
 
@@ -822,8 +869,14 @@ class HALO(BaseModel):
                     prox_mu: float = 0.0,
                     kd_lambda: float = 0.0,
                     kd_teacher=None,
-                    rate_mu: float = 0.0) -> None:
+                    rate_mu: float = 0.0,
+                    inv_kind: str = "none", inv_lam=0.0,
+                    inv_ref: dict = None) -> None:
         """Train the HALO model with a custom loop.
+
+        ``inv_kind`` / ``inv_lam`` / ``inv_ref``: cross-site V-REx or Fishr
+        penalty, same contract as :meth:`MDLM.train_model`; what this client
+        reports back is left in ``self.last_inv``.
 
         Named ``train_model`` (not ``train``) to avoid shadowing
         ``nn.Module.train()``. Uses the standard ``get_dataloader`` (which pads
@@ -943,6 +996,22 @@ class HALO(BaseModel):
         self.to(device)
         print(f"Training on: {device}")
 
+        if getattr(self, "dp", None):
+            from pyhealth.models.generators.dpsgd import dp_train
+            bad = [k for k, on in {
+                "sample_weight_fn": sample_weight_fn is not None,
+                "val_dataset": val_dataset is not None,
+                "prox_mu": prox_mu > 0, "kd_lambda": kd_lambda > 0,
+                "rate_mu": rate_mu > 0, "adapter_mu": adapter_mu > 0,
+                "adapter_l1": adapter_l1 > 0,
+                "adapter_sparsity": adapter_sparsity > 0,
+                "adapter_optim": adapter_optim != "adam",
+                "inv_kind": inv_kind != "none"}.items() if on]
+            if bad:
+                raise NotImplementedError(f"DP training does not support {bad}")
+            return dp_train(self, train_dataset, device, on_epoch_end,
+                            irm_rho, xm_k, float(adapter_lr) or None)
+
         # RATE PENALTY. Only wired into the plain-risk branch; the IRM and
         # best-of-K branches compute their loss elsewhere and would silently
         # ignore it. Refuse rather than run a penalty that is not there.
@@ -997,6 +1066,15 @@ class HALO(BaseModel):
             train_dataset, batch_size=self._batch_size, shuffle=True
         )
 
+        from pyhealth.models.generators import invariance as inv
+        if inv_kind not in inv.KINDS:
+            raise ValueError(f"inv_kind {inv_kind!r} not in {inv.KINDS}")
+        if inv_kind != "none" and (callable(irm_rho) or float(irm_rho) > 0
+                                   or kd_lambda > 0 or rate_mu > 0):
+            raise ValueError("inv_kind cannot be combined with irm_rho, "
+                             "kd_lambda or rate_mu.")
+        inv_ref = inv_ref or {}
+        inv_stats = inv.InvStats()
         global_loss = 1e10
         for epoch in tqdm(range(self._epochs), desc="Epochs"):
             rho = float(irm_rho(epoch)) if callable(irm_rho) else float(irm_rho)
@@ -1022,7 +1100,18 @@ class HALO(BaseModel):
                         sw = sw.to(self.device)
 
                 optimizer.zero_grad()
-                if rho > 0.0:
+                if inv_kind != "none":
+                    lam = float(inv_lam(epoch)) if callable(inv_lam) \
+                        else float(inv_lam)
+                    risk, penalty = self._inv_terms(batch_ehr, batch_mask, sw,
+                                                    xm_k, inv_kind, inv_ref,
+                                                    inv_stats)
+                    loss = risk + lam * penalty
+                    if lam > 1.0:
+                        loss = loss / lam
+                    epoch_risk_sum += risk.item()
+                    epoch_penalty_sum += penalty.item()
+                elif rho > 0.0:
                     risk, penalty = self._irm_terms(batch_ehr, batch_mask, sw,
                                                     xm_k=xm_k)
                     loss = risk + rho * penalty
@@ -1162,6 +1251,8 @@ class HALO(BaseModel):
             # making the model useless -- is invisible in the total. Set before
             # the callback so a logger can read them off the model.
             n_b = max(1, epoch_batches)
+            self.last_inv = (inv_stats.report() if inv_kind != "none"
+                             else None)
             self.last_irm = {"risk": epoch_risk_sum / n_b,
                              "penalty": epoch_penalty_sum / n_b,
                              "rho": rho}

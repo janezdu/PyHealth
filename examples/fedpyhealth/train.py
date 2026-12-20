@@ -71,7 +71,7 @@ from pyhealth.models.generators.fedreg import clear_prox_ref, set_prox_ref
 # --- configuration ----------------------------------------------------------
 # The cohort, the split and the vocabulary all come from the cache; nothing in
 # this file knows where eICU lives. SEED covers weight init only.
-SEED = 0
+SEED = int(os.environ.get("FEDPY_SEED", "0"))  # research: env override for replicates
 
 # Profiles select the *scale* of a run, NOT the data. Both read the same cohort
 # cache, so a "tiny" run exercises the same code path and the same 8 clients as
@@ -518,6 +518,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "backward, so expect ~2x step cost. Typical post-warmup "
                         "values are 1e2-1e4; it needs a sweep. run_name gets an "
                         "_irm suffix.")
+    p.add_argument("--dp-eps", type=float, default=None,
+                   help="Patient-level DP-SGD target epsilon (delta 1e-5), the "
+                        "same for every hospital; see generators/dpsgd.py. "
+                        "Unrelated to --dp-clip/--dp-sigma, which hide whole "
+                        "hospitals. 0/omitted = off.")
     p.add_argument("--dp-clip", type=float, default=None,
                    help="DP-FedAvg L2 clip norm S on each client's UPDATE. "
                         "Enables the DP aggregation path. Set it from the "
@@ -556,6 +561,27 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "NOT the usual 0.2: at 10 rounds a slower rate never "
                         "catches the decay (replay lands at 0.535 vs a true "
                         "median of 0.234).")
+    p.add_argument("--inv", choices=["none", "vrex", "fishr", "probe"],
+                   default=None,
+                   help="cross-site invariance penalty for the federated "
+                        "rounds (fedavg / fedavg_ft only), an alternative to "
+                        "IRM: vrex = variance of site risks (one scalar per "
+                        "site per round), fishr = per-sample output-layer "
+                        "gradient variance matched across sites (one head-"
+                        "sized vector per site per round). probe computes "
+                        "both and adds no penalty. Never applied in "
+                        "fine-tuning.")
+    p.add_argument("--inv-lam", type=float, default=None,
+                   help="weight of the --inv penalty (loss = risk + lam*pen, "
+                        "divided by lam when lam > 1, as for IRM).")
+    p.add_argument("--inv-relative", action="store_true", default=None,
+                   help="scale-free --inv penalties: V-REx (R-mu)^2/mu^2, Fishr "
+                        "||v-v_bar||^2/||v_bar||^2, so --inv-lam is O(1) for any "
+                        "model's loss scale.")
+    p.add_argument("--inv-warmup", type=int, default=None,
+                   help="local epochs (counted across rounds) with the --inv "
+                        "penalty OFF (lam = 0); statistics are still sent so "
+                        "the server reference exists when it switches on.")
     p.add_argument("--irm-warmup", type=int, default=None,
                    help="rounds (fedavg) or epochs (centralized/local) to hold "
                         "rho at 1.0 before jumping to --irm-rho. IRM cannot be "
@@ -748,7 +774,8 @@ def make_run_name(cfg: dict) -> str:
 #: Architecture knobs a warm start must agree on. Matching tensor shapes is not
 #: enough: n_heads changes how attention splits a weight without changing its
 #: shape, so a mismatch would load cleanly and mean nothing.
-INIT_ARCH_KEYS = ("embed_dim", "n_heads", "n_layers", "n_ctx", "latent_dim")
+INIT_ARCH_KEYS = ("embed_dim", "n_heads", "n_layers", "n_ctx", "latent_dim",
+                  "model", "mdlm_seq_len")
 
 #: Checkpoint files ``--init-from`` accepts in a save dir.
 INIT_CKPTS = ("centralized_state.pt", "fedavg_state.pt")
@@ -803,8 +830,11 @@ def load_init_state(path: str, cfg: dict, code_vocab: Dict[str, int],
     from utils.cohort import load_processor
 
     ckpt, src = _init_source(path)
+    # Runs older than MDLM recorded no model; its length matters to MDLM only.
+    src = {"model": "halo", **src}
     bad = {k: (src.get(k), cfg.get(k)) for k in INIT_ARCH_KEYS
-           if src.get(k) != cfg.get(k)}
+           if src.get(k) != cfg.get(k)
+           and (k != "mdlm_seq_len" or cfg.get("model") == "mdlm")}
     if bad:
         raise ValueError(
             f"--init-from {ckpt} was trained with a different architecture: "
@@ -881,7 +911,7 @@ def build_config(argv: List[str] = None) -> dict:
         "ckpt_every": args.ckpt_every,
         "snapshot_every": args.snapshot_every,
         "rare_upweight": args.rare_upweight,
-        "dp_clip": args.dp_clip, "dp_sigma": args.dp_sigma,
+        "dp_eps": args.dp_eps, "dp_clip": args.dp_clip, "dp_sigma": args.dp_sigma,
         "dp_mech": args.dp_mech, "dp_sketch_b": args.dp_sketch_b,
         "dp_adaptive": args.dp_adaptive, "dp_sigma_b": args.dp_sigma_b,
         "dp_adapt_lr": args.dp_adapt_lr,
@@ -902,6 +932,8 @@ def build_config(argv: List[str] = None) -> dict:
         "perada_kd_batch": args.perada_kd_batch,
         "irm_rho": args.irm_rho, "irm_warmup": args.irm_warmup,
         "irm_schedule": args.irm_schedule, "xm_k": args.xm_k,
+        "inv": args.inv, "inv_lam": args.inv_lam,
+        "inv_warmup": args.inv_warmup, "inv_relative": args.inv_relative,
         "dropout": args.dropout, "latent_dim": args.latent_dim,
         "model": args.model, "mdlm_seq_len": args.mdlm_seq_len,
         "mdlm_steps": args.mdlm_steps,
@@ -927,6 +959,7 @@ def build_config(argv: List[str] = None) -> dict:
     # Fall-back defaults for knobs not set by profile / YAML / CLI.
     cfg.setdefault("regime", "fedavg")
     cfg.setdefault("weighting", "sample")
+    cfg.setdefault("dp_eps", 0.0)
     cfg.setdefault("dp_clip", 0.0)
     cfg.setdefault("dp_sigma", 0.0)
     cfg.setdefault("dp_mech", "gaussian")
@@ -959,6 +992,10 @@ def build_config(argv: List[str] = None) -> dict:
     cfg.setdefault("perada_kd_batch", 64)
     cfg.setdefault("irm_rho", 0.0)
     cfg.setdefault("irm_warmup", 0)
+    cfg.setdefault("inv", "none")
+    cfg.setdefault("inv_lam", 0.0)
+    cfg.setdefault("inv_warmup", 0)
+    cfg.setdefault("inv_relative", False)
     cfg.setdefault("irm_schedule", "step")
     cfg.setdefault("xm_k", 1)
     cfg.setdefault("dropout", 0.0)
@@ -1568,8 +1605,19 @@ def run_fedavg(
     adapter_lr: float = 0.0,
     dp_mech: str = "gaussian",
     dp_sketch_b: int = 0,
+    inv_kind: str = "none",
+    inv_lam: float = 0.0,
+    inv_warmup: int = 0,
+    inv_relative: bool = False,
 ) -> object:
     """Train ``model`` with FedAvg across ``clients`` for ``n_rounds`` rounds.
+
+    ``inv_kind`` ("vrex" / "fishr" / "probe"): cross-site invariance. Each
+    client reports its round risk (and, for Fishr, its output-layer gradient
+    variance); the server averages them UNIFORMLY over sites and broadcasts the
+    result as next round's reference. See ``pyhealth.models.generators.
+    invariance``. The reference is not checkpointed: a resumed run rebuilds it
+    after one round.
 
     The model holds the *global* weights between rounds; ``model._epochs`` (set
     at construction) is the number of local epochs per round. Returns the model
@@ -1795,7 +1843,9 @@ def run_fedavg(
     comm_start = ({k: global_state[k].clone() for k in comm}
                   if comm is not None else None)
 
+    inv_ref: dict = {"relative": inv_relative}
     for r in range(start_round, n_rounds):
+        inv_reports: List[dict] = []
         # The state as BROADCAST this round. DP clips each client delta against
         # this, not against the post-aggregation state, so it has to be taken
         # before any client trains and kept for the aggregation step.
@@ -1880,7 +1930,12 @@ def run_fedavg(
                         xm_k=xm_k,
                         prox_mu=prox_mu,
                         rate_mu=rate_mu,
-                        adapter_lr=adapter_lr)
+                        adapter_lr=adapter_lr,
+                        **({} if inv_kind == "none" else dict(
+                            inv_kind=inv_kind, inv_ref=inv_ref,
+                            inv_lam=lambda e, s0=r * local_epochs
+                            + epoch_offset: (inv_lam if s0 + e >= inv_warmup
+                                             else 0.0))))
                 finally:
                     model._epochs = prev
 
@@ -1925,6 +1980,8 @@ def run_fedavg(
                 # Unsplit: one call, exactly as before. at=0 must stay on this
                 # path so existing runs remain reproducible bit for bit.
                 _train_block(local_train, local_epochs, 0)
+            if inv_kind != "none":
+                inv_reports.append(model.last_inv)
             snap = _snapshot(model)
             shared, mine = split_parts(snap, pkeys)
             if pkeys:
@@ -1939,6 +1996,18 @@ def run_fedavg(
             log(f"  round {r + 1}/{n_rounds}  client {cid}  (n={sizes[cid]}) done"
                 + (f"  emitted/observed {lr_['pred_over_obs']:.3f}" if lr_ else ""))
 
+        if inv_kind != "none" and inv_reports:
+            risks = [x["risk"] for x in inv_reports]
+            mu = sum(risks) / len(risks)
+            vs = [x["v"] for x in inv_reports if x["v"] is not None]
+            inv_ref = {"mu": mu, "relative": inv_relative,
+                       "v_bar": (torch.stack(vs).mean(0) if vs else None)}
+            var_r = sum((x - mu) ** 2 for x in risks) / len(risks)
+            m = lambda k: sum(x[k] for x in inv_reports) / len(inv_reports)
+            log(f"  [inv {inv_kind}] round {r + 1}: mean risk {mu:.4f}  "
+                f"risk var across sites {var_r:.3e}  penalty {m('penalty'):.3e}"
+                f"  probes vrex {m('vrex_probe'):.3e} fishr "
+                f"{m('fishr_probe'):.3e}")
         if writer is not None and round_final_losses:
             writer.add_scalar("loss_train/round_mean",
                               sum(round_final_losses) / len(round_final_losses), r)
@@ -2978,15 +3047,25 @@ if __name__ == "__main__":
                   f"integer rounds -- pick ft_epochs so total_epochs - ft_epochs "
                   f"is divisible by local_epochs for an exact match).")
 
+    if cfg["inv"] != "none":
+        if regime not in ("fedavg", "fedavg_ft"):
+            raise ValueError(f"--inv needs --regime fedavg or fedavg_ft, got "
+                             f"{regime}: it is a cross-site statistic of the "
+                             f"federated rounds.")
+        if cfg["irm_rho"] > 0:
+            raise ValueError("--inv replaces IRM; set --irm-rho 0.")
     if cfg["model"] == "mdlm":
         bad = []
-        ok = ("centralized", "local", "fedavg", "fedavg_ft", "fedprox")
+        # fedrep/lg_fedavg split by key (utils/fedparts.py knows MDLM's names);
+        # ditto is the FedProx penalty. perada needs a KD loss MDLM lacks.
+        ok = ("centralized", "local", "fedavg", "fedavg_ft", "fedprox",
+              "ditto", "fedrep", "lg_fedavg")
         if regime not in ok:
             bad.append(f"--regime {regime} (use {'/'.join(ok)})")
         if cfg["adapter"] not in ("none", "lora_head"):
             bad.append(f"--adapter {cfg['adapter']} (only none/lora_head)")
         for knob, off in (("dp_clip", 0.0), ("kd_lambda", 0.0),
-                          ("rate_mu", 0.0), ("init_from", None),
+                          ("rate_mu", 0.0),
                           ("selftrain_frac", 0.0), ("adapter_mu", 0.0),
                           ("adapter_l1", 0.0), ("adapter_sparsity", 0.0)):
             if cfg.get(knob, off) != off:
@@ -2994,8 +3073,28 @@ if __name__ == "__main__":
         if bad:
             raise ValueError("--model mdlm does not support: " + ", ".join(bad))
 
+    if cfg["dp_eps"]:
+        bad = [k for k in ("early_stop", "rare_upweight", "resume",
+                           "dp_clip", "selftrain_frac") if cfg.get(k)]
+        if regime not in ("local", "centralized", "fedavg", "fedavg_ft"):
+            bad.append(f"regime {regime}")
+        if bad:
+            # Each of these reads real patients outside the accounted steps, or
+            # (resume) could replay steps the accountant has not been told of.
+            raise ValueError(f"--dp-eps does not support: {bad}")
+        # One ledger per run, shared by every model built, so fine-tuning is
+        # charged to the same budget as the federated rounds before it.
+        dp_ledger = {"eps": cfg["dp_eps"], "delta": 1e-5,
+                     "epochs": total_epochs}
+
     def build_model(epochs: int):
         """Fresh generator sharing the global vocab (so weights are compatible)."""
+        m = _build_model(epochs)
+        if cfg["dp_eps"]:
+            m.dp = dp_ledger
+        return m
+
+    def _build_model(epochs: int):
         if cfg["model"] == "mdlm":
             return MDLM(
                 dataset=sample_dataset,
@@ -3237,6 +3336,9 @@ if __name__ == "__main__":
                            # Only a frozen-trunk run: under fedavg_ft this knob
                            # belongs to the fine-tuning stage, not the rounds.
                            adapter_lr=cfg["adapter_lr"] if freeze_trunk else 0.0,
+                           inv_kind=cfg["inv"], inv_lam=cfg["inv_lam"],
+                           inv_warmup=cfg["inv_warmup"],
+                           inv_relative=bool(cfg["inv_relative"]),
                            dp_mech=cfg["dp_mech"],
                            dp_sketch_b=cfg["dp_sketch_b"])
             # STEP 5: generate synthetic patients from the single global/server
