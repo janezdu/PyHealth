@@ -1,12 +1,14 @@
 """Per-hospital fine-tuning of an MDLM generator with targeted masking.
 
 Runs ``train.py --regime local`` (each hospital trains alone on its own data,
-early-stopped on its own val fold) with two additions:
+early-stopped on its own val fold) or ``--regime fedavg`` (targeting applied in
+each client's local update during federation), with two additions:
 
 * ``--start``: every hospital's model starts from trained weights instead of
   from scratch. Either ``local:<save_dir>`` (hospital h starts from that run's
   ``local_<h>.pt``) or a save dir / ``.pt`` holding one global state
-  (``fedavg_state.pt`` or ``centralized_state.pt``).
+  (``fedavg_state.pt`` or ``centralized_state.pt``). Optional: without it each
+  model starts as train.py would start it (from scratch). Local regime only.
 * targeted masking: for hospital h, tokens whose code matches one of h's
   regexes in ``--targets`` are masked with probability at least
   ``--target-prob`` (the usual MDLM rate t otherwise) and their masked-token
@@ -15,8 +17,10 @@ early-stopped on its own val fold) with two additions:
   the same question the downstream task bench asks. ``--target-prob 0
   --target-weight 1`` is plain fine-tuning (the control).
 
-The targeting is applied in validation too, so early stopping selects for the
-objective being trained. It changes the training objective only; sampling is
+Local regime: the targeting is applied in validation too (validation runs
+inside train_model), so early stopping selects for the objective being trained.
+FedAvg regime: targeting is on only inside each client's local update; the
+server's validation loss is the standard, untargeted one. It changes the training objective only; sampling is
 unchanged.
 
 Usage (everything after ``--`` goes to train.py; use --regime local):
@@ -44,16 +48,20 @@ def parse():
         raise SystemExit("usage: ft_targeted.py [options] -- <train.py args>")
     k = argv.index("--")
     p = argparse.ArgumentParser()
-    p.add_argument("--start", required=True,
-                   help="local:<save_dir> or a save dir / .pt with one global state")
+    p.add_argument("--start", default=None,
+                   help="local:<save_dir> or a save dir / .pt with one global state "
+                        "(local regime only; omit to train from scratch)")
     p.add_argument("--targets", required=True,
                    help="JSON {hospital_id: [ICD regex, ...]}")
     p.add_argument("--target-prob", type=float, default=0.5)
     p.add_argument("--target-weight", type=float, default=2.0)
     args = p.parse_args(argv[:k])
     train_args = argv[k + 1:]
-    if "--regime" not in train_args or train_args[train_args.index("--regime") + 1] != "local":
-        raise SystemExit("pass --regime local to train.py: this wrapper fine-tunes per hospital")
+    regime = train_args[train_args.index("--regime") + 1] if "--regime" in train_args else None
+    if regime not in ("local", "fedavg"):
+        raise SystemExit("pass --regime local or --regime fedavg to train.py")
+    if regime == "fedavg" and args.start:
+        raise SystemExit("--start is for --regime local; FedAvg here trains from scratch")
     if "--resume" in train_args or "--init-from" in train_args:
         raise SystemExit("--resume / --init-from would fight --start; leave them out")
     return args, train_args
@@ -82,24 +90,31 @@ def install(args):
     from pyhealth.models.generators import mdlm as M
     targets = {h: [re.compile(r) for r in rx]
                for h, rx in json.load(open(args.targets)).items() if not h.startswith("_")}
-    state = {"hid": None}
+    state = {"hid": None, "by_dataset": {}}
 
     orig_train, orig_corrupt, orig_nelbo = M.MDLM.train_model, M.MDLM._corrupt, M.MDLM._nelbo
 
     def train_model(self, *a, **kw):
-        hid = state["hid"]
+        ds = a[0] if a else kw.get("train_dataset")
+        hid = state["by_dataset"].get(id(ds), state["hid"])
         if hid is None:
-            raise RuntimeError("hospital id unknown: was make_site_stopper called?")
-        self.load_state_dict(start_state_for(args.start, hid))
+            raise RuntimeError("hospital id unknown: neither run_fedavg nor make_site_stopper saw it")
+        if args.start:
+            self.load_state_dict(start_state_for(args.start, hid))
         vocab = self.visits_processor.code_vocab
         rx = targets.get(hid, [])
         ids = sorted(i for c, i in vocab.items() if any(r.match(str(c)) for r in rx))
         on = bool(ids) and (args.target_prob > 0 or args.target_weight != 1)
         self._tft_ids = torch.tensor(ids, dtype=torch.long) if on else None
-        print(f"[ft_targeted] hospital {hid}: start={args.start}  "
+        if not state.get("said", {}).get(hid):
+            state.setdefault("said", {})[hid] = True
+            print(f"[ft_targeted] hospital {hid}: start={args.start}  "
               f"target codes={len(ids)}  prob={args.target_prob}  weight={args.target_weight}"
               f"{'' if on else '  (no targeting)'}", flush=True)
-        return orig_train(self, *a, **kw)
+        try:
+            return orig_train(self, *a, **kw)
+        finally:
+            self._tft_ids = None      # never leak one client's targeting into validation or the next client
 
     def _corrupt(self, tokens, generator=None):
         xt, masked, t = orig_corrupt(self, tokens, generator)
@@ -135,6 +150,12 @@ def install(args):
             state["hid"] = str(hid)
             return orig(hid, *a, **kw)
         g["make_site_stopper"] = make_site_stopper
+        orig_fed = g["run_fedavg"]
+
+        def run_fedavg(model, clients, *a, **kw):
+            state["by_dataset"] = {id(ds): str(cid) for cid, ds in clients.items()}
+            return orig_fed(model, clients, *a, **kw)
+        g["run_fedavg"] = run_fedavg
     return hook
 
 
