@@ -132,7 +132,7 @@ def fit_guide(rows, y, K, code_mask, kind, device, pairs=None, drop=(), Cs=(0.01
     if folds >= 2:
         clf = LogisticRegressionCV(Cs=list(Cs), cv=folds, scoring="neg_log_loss", class_weight="balanced",
                                    max_iter=3000).fit(X, y)
-        C = float(clf.C_[0])
+        C = float(np.ravel(clf.C_)[0])
     else:
         C = Cs[0]
         clf = LogisticRegression(C=C, class_weight="balanced", max_iter=3000).fit(X, y)
