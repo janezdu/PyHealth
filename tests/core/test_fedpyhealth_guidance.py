@@ -21,7 +21,8 @@ def _random_guide(kind, pairs, K=12, seed=0):
     W = None
     if pairs:
         W = rng.normal(size=(K, K)); W = (W + W.T) / 2; np.fill_diagonal(W, 0); W[:2] = 0; W[:, :2] = 0
-    return gg.Guide(w, W, rng.normal(), kind, "cpu")
+    len_mask = np.ones(K); len_mask[:2] = 0      # length counts codes only
+    return gg.Guide(w, W, rng.normal(), kind, "cpu", w_len=rng.normal(), len_mask=len_mask)
 
 
 @pytest.mark.parametrize("kind", ["class", "ratio"])
